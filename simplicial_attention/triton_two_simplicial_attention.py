@@ -1,1086 +1,881 @@
-from __future__ import annotations
-
-from functools import partial
-
-import math
-from math import ceil
+import inspect
+from typing import Optional, Tuple, Union
 
 import torch
-from torch import Tensor, arange
-import torch.nn.functional as F
-
-from einops import repeat, rearrange, reduce
-
-# helper functions
-
-def exists(v):
-    return v is not None
-
-def default(val, d):
-    return val if exists(val) else d
-
-def divisible_by(num, den):
-    return (num % den) == 0
-
-def round_up_multiple(n, mult):
-    return ceil(n / mult) * mult
-
-def pad_at_dim(t, pad: tuple[int, int], *, dim = -1, value = 0.):
-    dims_from_right = (- dim - 1) if dim < 0 else (t.ndim - dim - 1)
-    zeros = ((0, 0) * dims_from_right)
-    return F.pad(t, (*zeros, *pad), value = value)
-
-def pad_to_multiple(t, mult, *, dim):
-    length = t.shape[dim]
-    padded_length = round_up_multiple(length, mult)
-    remainder = padded_length - length
-    return pad_at_dim(t, (0, remainder), dim = dim)
-
-def is_contiguous(x):
-    return x.stride(-1) == 1
-
-# taken from appendix B https://arxiv.org/abs/2507.02754
-
-import triton
-import triton.language as tl
-from triton.language.extra import libdevice
-
-@triton.autotune (
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_Q": 64, "BLOCK_SIZE_KV": 32, "HEAD_DIM": 64},
-            num_stages=1,
-            num_warps=4,
-        ),
-    ],
-    key=["HEAD_DIM"],
-)
-@triton.jit
-def two_simplicial_attn_fwd_kernel(
-    Q_ptr,  # [b, s, k, h]
-    K1_ptr,  # [b, s, k, h]
-    K2_ptr,  # [b, s, k, h]
-    V1_ptr,  # [b, s, k, h]
-    V2_ptr,  # [b, s, k, h]
-    O_ptr,  # [b, s, k, h]
-    M_ptr,  # [b, k, s]
-    bs,
-    seq_len,
-    num_heads,
-    head_dim,
-    w1: tl.constexpr,
-    w2: tl.constexpr,
-    q_stride_b,
-    q_stride_s,
-    q_stride_k,
-    q_stride_h,
-    k1_stride_b,
-    k1_stride_s,
-    k1_stride_k,
-    k1_stride_h,
-    k2_stride_b,
-    k2_stride_s,
-    k2_stride_k,
-    k2_stride_h,
-    v1_stride_b,
-    v1_stride_s,
-    v1_stride_k,
-    v1_stride_h,
-    v2_stride_b,
-    v2_stride_s,
-    v2_stride_k,
-    v2_stride_h,
-    out_stride_b,
-    out_stride_s,
-    out_stride_k,
-    out_stride_h,
-    m_stride_b,
-    m_stride_k,
-    m_stride_s,
-    BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_KV: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    # INPUT_PRECISION: tl.constexpr,
-    SM_SCALE: tl.constexpr,
-    K2_BIAS: tl.constexpr,
-    V2_BIAS: tl.constexpr,
-    num_stages: tl.constexpr,
-    IS_CAUSAL: tl.constexpr
-):
-    data_dtype = tl.bfloat16
-    compute_dtype = tl.float32
-    gemm_dtype = tl.bfloat16
-
-    q_start = tl.program_id(0) * BLOCK_SIZE_Q
-    q_end = q_start + BLOCK_SIZE_Q
-    bk = tl.program_id(1)
-
-    offs_b = bk // num_heads
-    offs_k = bk % num_heads
-
-    qkv_offs_bk = offs_b * q_stride_b + offs_k * q_stride_k
-
-    Q_ptr += qkv_offs_bk
-    K1_ptr += qkv_offs_bk
-    K2_ptr += qkv_offs_bk
-    V1_ptr += qkv_offs_bk
-    V2_ptr += qkv_offs_bk
-    O_ptr += qkv_offs_bk
-    M_ptr += offs_b * m_stride_b + offs_k * m_stride_k
-
-    m_i = tl.zeros((BLOCK_SIZE_Q,), dtype=compute_dtype) - float("inf")
-    l_i = tl.zeros((BLOCK_SIZE_Q,), dtype=compute_dtype)
-    acc = tl.zeros((BLOCK_SIZE_Q, HEAD_DIM), dtype=compute_dtype)
-
-    q_offs_s = q_start + tl.arange(0, BLOCK_SIZE_Q)
-    qkv_offs_h = tl.arange(0, HEAD_DIM)
-
-    q_mask_s = q_offs_s < seq_len
-    qkv_mask_h = qkv_offs_h < head_dim
-
-    q_offs = q_offs_s[:, None] * q_stride_s + qkv_offs_h[None, :] * q_stride_h
-    q_mask = q_mask_s[:, None] & qkv_mask_h[None, :]
-
-    q_tile = tl.load(Q_ptr + q_offs, mask=q_mask).to(compute_dtype)  # [BLOCK_SIZE_Q, HEAD_DIM]
-
-    softmax_scale = tl.cast(SM_SCALE, gemm_dtype)
-
-    for kv1_idx in tl.range(tl.maximum(0, q_start - w1), tl.minimum(seq_len, q_end)):
-        k1_offs = kv1_idx * k1_stride_s + qkv_offs_h * k1_stride_h
-        k1_tile = (tl.load(K1_ptr + k1_offs, mask=qkv_mask_h).to(compute_dtype))[None, :]  # [1, HEAD_DIM]
-        qk1 = q_tile * k1_tile  # [BLOCK_SIZE_Q, HEAD_DIM]
-        qk1 = qk1.to(gemm_dtype)
-
-        v1_offs = kv1_idx * v1_stride_s + qkv_offs_h * v1_stride_h
-        v1_tile = (tl.load(V1_ptr + v1_offs, mask=qkv_mask_h).to(compute_dtype))[None, :]  # [1, HEAD_DIM]
-
-        for kv2_idx in tl.range(
-            tl.maximum(0, q_start - w2),
-            tl.minimum(seq_len, q_end),
-            BLOCK_SIZE_KV,
-            num_stages=num_stages,
-        ):
-            kv2_offs_s = kv2_idx + tl.arange(0, BLOCK_SIZE_KV)
-            kv2_mask_s = kv2_offs_s < seq_len
-
-            k2t_mask = kv2_mask_s[None, :] & qkv_mask_h[:, None]
-            v2_mask = kv2_mask_s[:, None] & qkv_mask_h[None, :]
-
-            k2_offs = (kv2_offs_s[None, :] * k2_stride_s + qkv_offs_h[:, None] * k2_stride_h)
-            v2_offs = kv2_offs_s[:, None] * v2_stride_s + qkv_offs_h[None, :] * v2_stride_h
-
-            k2t_tile = tl.load(K2_ptr + k2_offs, mask=k2t_mask).to(compute_dtype)  # [HEAD_DIM, BLOCK_SIZE_KV]
-            v2_tile = tl.load(V2_ptr + v2_offs, mask=v2_mask).to(compute_dtype)  # [BLOCK_SIZE_KV, HEAD_DIM]
-
-            k2t_tile += K2_BIAS
-            v2_tile += V2_BIAS
-
-            k2t_tile = k2t_tile.to(gemm_dtype)
-            v2_tile = v2_tile.to(compute_dtype)
-
-            qk = tl.dot(
-                qk1 * softmax_scale,
-                k2t_tile,
-                # input_precision="132",  # INPUT_PRECISION,
-                out_dtype=tl.float32,
-            )  # [BLOCK_SIZE_Q, BLOCK_SIZE_KV]
-
-            qk_mask = q_mask_s[:, None] & kv2_mask_s[None, :]
-
-            if IS_CAUSAL:
-                # Mask for q_idx - w1 < kv1_idx <= q_idx and q_idx - w2 < kv2_offs_s <= q_idx
-                kv1_local_mask = ((q_offs_s[:, None] - w1) < kv1_idx) & (kv1_idx <= q_offs_s[:, None])
-                kv2_local_mask = ((q_offs_s[:, None] - w2) < kv2_offs_s[None, :]) & (kv2_offs_s[None, :] <= q_offs_s[:, None])
-                qk_mask &= kv1_local_mask & kv2_local_mask
-
-                qk += tl.where(qk_mask, 0, -1.0e38)
-
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            p = tl.math.exp(qk - m_ij[:, None])
-            l_ij = tl.sum(p, 1)
-
-            alpha = tl.math.exp(m_i - m_ij)
-            l_i = alpha * l_i + l_ij
-
-            acc *= alpha[:, None]
-
-            v12_tile = v1_tile * v2_tile  # [BLOCK_SIZE_KV, HEAD_DIM]
-            acc += tl.dot(
-                p.to(gemm_dtype),
-                v12_tile.to(gemm_dtype),
-                # input_precision="leee",  # INPUT_PRECISION,
-                out_dtype=tl.float32,
-            )
-
-            m_i = m_ij
-
-    acc /= l_i[:, None]
-
-    acc = tl.where(q_mask, acc, 0.0)
-    acc = acc.to(data_dtype)
-
-    out_offs = q_offs_s[:, None] * out_stride_s + qkv_offs_h[None, :] * out_stride_h
-    tl.store(O_ptr + out_offs, acc, mask=q_mask)
-
-    m = m_i + tl.log(l_i)
-    m_offs = q_offs_s * m_stride_s
-    m_mask = q_offs_s < seq_len
-    tl.store(M_ptr + m_offs, m, mask=m_mask)
-
-@triton.jit
-def backward_preprocess_do_o_dot(
-    O,
-    DO,
-    D,
-    stride_ob,
-    stride_om,
-    stride_oh,
-    stride_dob,
-    stride_dom,
-    stride_doh,
-    num_heads,
-    seq_len,
-    dim,
-    BLOCK: tl.constexpr,
-    BLOCK_HEADDIM: tl.constexpr,
-):
-    start_m = tl.program_id(0)
-    off_hb = tl.program_id(1)
-    off_b = off_hb // num_heads
-    off_h = off_hb % num_heads
-
-    # initialize offsets
-
-    offs_m = start_m * BLOCK + tl.arange(0, BLOCK)
-    offs_d = tl.arange(0, BLOCK_HEADDIM)
-
-    O += off_b * stride_ob + off_h * stride_oh
-    DO += off_b * stride_dob + off_h * stride_doh
-
-    # load
-
-    seq_mask = offs_m[:, None] < seq_len
-    dim_mask = offs_d[None, :] < dim
-    mask = seq_mask & dim_mask
-
-    o = tl.load(
-        O +
-        offs_m[:, None] * stride_om +
-        offs_d[None, :],
-        mask = mask,
-        other = 0.0,
-    ).to(tl.float32)
-
-    do = tl.load(
-        DO
-        + offs_m[:, None] * stride_dom
-        + offs_d[None, :],
-        mask = mask,
-        other = 0.0,
-    ).to(tl.float32)
-
-    delta = tl.sum(o * do, axis = 1)
-
-    # write-back
-
-    tl.store(D + off_hb * seq_len + offs_m, delta)
-
-@triton.autotune (
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_Q": 64, "BLOCK_SIZE_KV": 32, "HEAD_DIM": 64},
-            num_stages=1,
-            num_warps=4,
-        ),
-    ],
-    key=["HEAD_DIM"],
-)
-@triton.jit
-def two_simplicial_attn_bwd_kv1_kernel(
-    Q_ptr,  # [b, s, k, h]
-    K1_ptr,  # [b, s, k, h]
-    K2_ptr,  # [b, s, k, h]
-    V1_ptr,  # [b, s, k, h]
-    V2_ptr,  # [b, s, k, h]
-    do_ptr,  # [b, s, k, h]
-    M_ptr,  # [b, k, s]
-    D_ptr,  # [b, k, s]
-    dQ_ptr,  # [b, s, k, h]
-    dK1_ptr,  # [b, s, k, h]
-    dV1_ptr,  # [b, s, k, h]
-    # Skip writing dk2, dv2 for now.
-    bs,
-    seq_len,
-    num_heads,
-    head_dim,
-    w1,  # Q[i]: KV1(i-w1, i]
-    w2,  # Q[i]: KV2(i-w2, i]
-    q_stride_b,
-    q_stride_s,
-    q_stride_k,
-    q_stride_h,
-    k1_stride_b,
-    k1_stride_s,
-    k1_stride_k,
-    k1_stride_h,
-    k2_stride_b,
-    k2_stride_s,
-    k2_stride_k,
-    k2_stride_h,
-    v1_stride_b,
-    v1_stride_s,
-    v1_stride_k,
-    v1_stride_h,
-    v2_stride_b,
-    v2_stride_s,
-    v2_stride_k,
-    v2_stride_h,
-    do_stride_b,
-    do_stride_s,
-    do_stride_k,
-    do_stride_h,
-    m_stride_b,
-    m_stride_k,
-    m_stride_s,
-    d_stride_b,
-    d_stride_k,
-    d_stride_s,
-    dq_stride_b,
-    dq_stride_s,
-    dq_stride_k,
-    dq_stride_h,
-    dk1_stride_b,
-    dk1_stride_s,
-    dk1_stride_k,
-    dk1_stride_h,
-    dv1_stride_b,
-    dv1_stride_s,
-    dv1_stride_k,
-    dv1_stride_h,
-    BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_KV: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    SM_SCALE: tl.constexpr,
-    K2_BIAS: tl.constexpr,
-    V2_BIAS: tl.constexpr,
-    COMPUTE_DQ: tl.constexpr,
-    num_stages: tl.constexpr,
-    is_flipped: tl.constexpr,
-    IS_CAUSAL: tl.constexpr,
-):
-    data_dtype = tl.bfloat16
-    compute_dtype = tl.float32
-    gemm_dtype = tl.bfloat16
-
-    kv1_start = tl.program_id(0) * BLOCK_SIZE_KV
-    kv1_end = kv1_start + BLOCK_SIZE_KV
-    bk = tl.program_id(1)
-
-    offs_b = bk // num_heads
-    offs_k = bk % num_heads
-
-    qkv_offs_bk = offs_b * q_stride_b + offs_k * q_stride_k
-
-    Q_ptr += qkv_offs_bk
-    K1_ptr += qkv_offs_bk
-    K2_ptr += qkv_offs_bk
-    V1_ptr += qkv_offs_bk
-    V2_ptr += qkv_offs_bk
-
-    do_ptr += offs_b * do_stride_b + offs_k * do_stride_k
-    M_ptr += offs_b * m_stride_b + offs_k * m_stride_k
-    D_ptr += offs_b * d_stride_b + offs_k * d_stride_k
-    dK1_ptr += offs_b * dk1_stride_b + offs_k * dk1_stride_k
-    dV1_ptr += offs_b * dv1_stride_b + offs_k * dv1_stride_k
-    if COMPUTE_DQ:
-        dQ_ptr += offs_b * dq_stride_b + offs_k * dq_stride_k
-
-    softmax_scale = tl.cast(SM_SCALE, gemm_dtype)
-
-    qkv_offs_h = tl.arange(0, HEAD_DIM)
-    qkv_mask_h = qkv_offs_h < head_dim
-
-    kv1_offs_s = kv1_start + tl.arange(0, BLOCK_SIZE_KV)
-    k1_offs = kv1_offs_s[:, None] * k1_stride_s + qkv_offs_h[None, :] * k1_stride_h
-    kv1_mask_s = kv1_offs_s < seq_len
-    kv1_mask = kv1_mask_s[:, None] & qkv_mask_h[None, :]
-    k1_tile = tl.load(K1_ptr + k1_offs, mask=kv1_mask).to(compute_dtype)  # [BLOCK_SIZE_KV, HEAD_DIM]
-
-    v1_offs = kv1_offs_s[:, None] * v1_stride_s + qkv_offs_h[None, :] * v1_stride_h
-    v1_tile = tl.load(V1_ptr + v1_offs, mask=kv1_mask).to(compute_dtype)  # [BLOCK_SIZE_KV, HEAD_DIM]
-
-    if is_flipped:
-        k1_tile += K2_BIAS
-        v1_tile += V2_BIAS
-
-    dv1 = tl.zeros((BLOCK_SIZE_KV, HEAD_DIM), compute_dtype)
-    dk1 = tl.zeros((BLOCK_SIZE_KV, HEAD_DIM), compute_dtype)
-
-    for kv2_idx in tl.range(
-        tl.maximum(0, kv1_start - w2), tl.minimum(seq_len, kv1_end + w1)
-    ):
-        k2_offs = kv2_idx * k2_stride_s + qkv_offs_h * k2_stride_h
-        k2_tile = (tl.load(K2_ptr + k2_offs, mask=qkv_mask_h).to(compute_dtype))[None, :]  # [1, HEAD_DIM]
-
-        v2_offs = kv2_idx * v2_stride_s + qkv_offs_h * v2_stride_h
-        v2_tile = (tl.load(V2_ptr + v2_offs, mask=qkv_mask_h).to(compute_dtype))[None, :]  # [1, HEAD_DIM]
-
-        if not is_flipped:
-            k2_tile += K2_BIAS
-            v2_tile += V2_BIAS
-
-        k1k2 = k1_tile * k2_tile  # [BLOCK_SIZE_KV, HEAD_DIM]
-        v1v2 = v1_tile * v2_tile  # [BLOCK_SIZE_KV, HEAD_DIM]
-
-        k1k2 = k1k2.to(gemm_dtype)
-        v1v2 = v1v2.to(gemm_dtype)
-
-        q_start = tl.maximum(kv1_start, kv2_idx)
-        q_end = tl.minimum(seq_len, tl.minimum(kv1_end + w1, kv2_idx + w2))
-
-        for q_idx in tl.range(q_start, q_end, BLOCK_SIZE_Q):
-            # Load qt, m, d, do
-            q_offs_s = q_idx + tl.arange(0, BLOCK_SIZE_Q)
-            q_offs = q_offs_s[None, :] * q_stride_s + qkv_offs_h[:, None] * q_stride_h
-            q_mask_s = q_offs_s < seq_len
-            qt_mask = q_mask_s[None, :] & qkv_mask_h[:, None]
-            qt_tile = tl.load(Q_ptr + q_offs, mask=qt_mask).to(gemm_dtype)  # [HEAD_DIM, BLOCK_SIZE_Q]
-
-            m_offs = q_offs_s * m_stride_s
-            m_tile = tl.load(M_ptr + m_offs, mask=q_mask_s).to(compute_dtype)[None, :]  # [1, BLOCK_SIZE_Q]
-
-            d_offs = q_offs_s * d_stride_s
-            d_tile = tl.load(D_ptr + d_offs, mask=q_mask_s).to(compute_dtype)[None, :]  # [1, BLOCK_SIZE_Q]
-
-            do_offs = (q_offs_s[:, None] * do_stride_s + qkv_offs_h[None, :] * do_stride_h)
-            do_tile = tl.load(
-                do_ptr + do_offs, mask=q_mask_s[:, None] & qkv_mask_h[None, :]
-            ).to(compute_dtype)  # [BLOCK_SIZE_Q, HEAD_DIM]
-
-            if COMPUTE_DQ:
-                dq = tl.zeros((BLOCK_SIZE_Q, HEAD_DIM), tl.float32)
-
-            qkkT = tl.dot(k1k2, qt_tile) * softmax_scale  # [BLOCK_SIZE_KV, BLOCK_SIZE_Q]
-
-            if IS_CAUSAL:
-                # Mask qkkt to inf
-                kv1_local_mask = ((q_offs_s[None, :] - w1) < kv1_offs_s[:, None]) & (kv1_offs_s[:, None] <= q_offs_s[None, :])
-                kv2_local_mask = ((q_offs_s - w2) < kv2_idx) & (kv2_idx <= q_offs_s)
-                local_mask = kv1_local_mask & kv2_local_mask[None, :]  # [BLOCK_SIZE_KV, BLOCK_SIZE_Q]
-
-                qkkT = tl.where(local_mask, qkkT, -1.0e38)
-
-            pT = tl.exp(qkkT - m_tile)  # [BLOCK_SIZE_KV, BLOCK_SIZE_Q]
-
-            if IS_CAUSAL:
-                pT = tl.where(local_mask, pT, 0.0)
-        
-            do_v2 = do_tile * v2_tile  # [BLOCK_SIZE_Q, HEAD_DIM]
-            dv1 += tl.dot(pT.to(gemm_dtype), do_v2.to(gemm_dtype), out_dtype=tl.float32)  # [BLOCK_SIZE_KV, HEAD_DIM]
-
-            dpT = tl.dot(v1v2, tl.trans(do_tile.to(gemm_dtype)), out_dtype=tl.float32)  # [BLOCK_SIZE_KV, BLOCK_SIZE_Q]
-            dsT = pT * (dpT - d_tile)  # [BLOCK_SIZE_KV, BLOCK_SIZE_Q]
-
-            if IS_CAUSAL:
-                dsT = tl.where(local_mask, dsT, 0.0)
-
-            dsT *= softmax_scale
-
-            dk1 += (tl.dot(dsT.to(gemm_dtype), tl.trans(qt_tile), out_dtype=tl.float32) * k2_tile.to(tl.float32))
-
-            if COMPUTE_DQ:
-                dsT = dsT.to(gemm_dtype)
-                dq += (tl.dot(tl.trans(dsT), k1k2, out_dtype=tl.float32))  # [BLOCK_SIZE_Q, HEAD_DIM] - note: softmax_scale removed, think it was reapplied again erroneously
-
-                dq_offs = (q_offs_s[:, None] * dq_stride_s + qkv_offs_h[None, :] * dq_stride_h)
-                tl.atomic_add(
-                    dQ_ptr + dq_offs, dq, mask=q_mask_s[:, None] & qkv_mask_h[None, :]
-                )
-
-    dv1_offs = kv1_offs_s[:, None] * dv1_stride_s + qkv_offs_h[None, :] * dv1_stride_h
-    dk1_offs = kv1_offs_s[:, None] * dk1_stride_s + qkv_offs_h[None, :] * dk1_stride_h
-    tl.store(dV1_ptr + dv1_offs, dv1.to(data_dtype), mask=kv1_mask)
-    tl.store(dK1_ptr + dk1_offs, dk1.to(data_dtype), mask=kv1_mask)
-
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_Q": 32, "BLOCK_SIZE_KV2": 64, "HEAD_DIM": 64},
-            num_stages=1,
-            num_warps=4,
-        ),
-    ],
-    key=["HEAD_DIM"],
-)
-@triton.jit
-def two_simplicial_attn_bwd_kv2q_kernel(
-    Q_ptr,  # [b, s, k, h]
-    K1_ptr,  # [b, s, k, h]
-    K2_ptr,  # [b, s, k, h]
-    V1_ptr,  # [b, s, k, h]
-    V2_ptr,  # [b, s, k, h]
-    do_ptr,  # [b, s, k, h]
-    M_ptr,  # [b, k, s]
-    D_ptr,  # [b, k, s]
-    dQ_ptr,  # [b, s, k, h]
-    dK2_ptr,  # [b, s, k, h]
-    dV2_ptr,  # [b, s, k, h]
-    bs,
-    seq_len,
-    num_heads,
-    head_dim,
-    w1,  # Q[i]: KV1(i-w1, i]
-    w2,  # Q[i]: KV2(i-w2, i]
-    q_stride_b,
-    q_stride_s,
-    q_stride_k,
-    q_stride_h,
-    k1_stride_b,
-    k1_stride_s,
-    k1_stride_k,
-    k1_stride_h,
-    k2_stride_b,
-    k2_stride_s,
-    k2_stride_k,
-    k2_stride_h,
-    v1_stride_b,
-    v1_stride_s,
-    v1_stride_k,
-    v1_stride_h,
-    v2_stride_b,
-    v2_stride_s,
-    v2_stride_k,
-    v2_stride_h,
-    do_stride_b,
-    do_stride_s,
-    do_stride_k,
-    do_stride_h,
-    m_stride_b,
-    m_stride_k,
-    m_stride_s,
-    d_stride_b,
-    d_stride_k,
-    d_stride_s,
-    dq_stride_b,
-    dq_stride_s,
-    dq_stride_k,
-    dq_stride_h,
-    dk2_stride_b,
-    dk2_stride_s,
-    dk2_stride_k,
-    dk2_stride_h,
-    dv2_stride_b,
-    dv2_stride_s,
-    dv2_stride_k,
-    dv2_stride_h,
-    BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_KV2: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    SM_SCALE: tl.constexpr,
-    K2_BIAS: tl.constexpr,
-    V2_BIAS: tl.constexpr,
-    num_stages: tl.constexpr,
-    IS_SECOND_PASS: tl.constexpr,
-    IS_CAUSAL: tl.constexpr,
-):
-    assert BLOCK_SIZE_KV2 >= BLOCK_SIZE_Q + w2
-    data_dtype = tl.bfloat16
-    compute_dtype = tl.float32
-    gemm_dtype = tl.bfloat16
-
-    # First pass does even tiles, second pass does odd tiles.
-    q_start = tl.program_id(0) * BLOCK_SIZE_KV2
-    if IS_SECOND_PASS:
-        q_start += BLOCK_SIZE_Q
-    q_end = q_start + BLOCK_SIZE_Q
-    kv2_start = q_start - w2
-
-    bk = tl.program_id(1)
-    offs_b = bk // num_heads
-    offs_k = bk % num_heads
-
-    qkv_offs_bk = offs_b * q_stride_b + offs_k * q_stride_k
-
-    Q_ptr += qkv_offs_bk
-    K1_ptr += qkv_offs_bk
-    K2_ptr += qkv_offs_bk
-    V1_ptr += qkv_offs_bk
-    V2_ptr += qkv_offs_bk
-
-    do_ptr += offs_b * do_stride_b + offs_k * do_stride_k
-    M_ptr += offs_b * m_stride_b + offs_k * m_stride_k
-    D_ptr += offs_b * d_stride_b + offs_k * d_stride_k
-    dQ_ptr += offs_b * dq_stride_b + offs_k * dq_stride_k
-    dK2_ptr += offs_b * dk2_stride_b + offs_k * dk2_stride_k
-    dV2_ptr += offs_b * dv2_stride_b + offs_k * dv2_stride_k
-
-    softmax_scale = tl.cast(SM_SCALE, gemm_dtype)
-    qkv_offs_h = tl.arange(0, HEAD_DIM)
-    qkv_mask_h = qkv_offs_h < head_dim
-
-    q_offs_s = q_start + tl.arange(0, BLOCK_SIZE_Q)
-    kv2_offs_s = kv2_start + tl.arange(0, BLOCK_SIZE_KV2)
-    q_offs = q_offs_s[:, None] * q_stride_s + qkv_offs_h[None, :] * q_stride_h
-    kv2_offs = kv2_offs_s[:, None] * k2_stride_s + qkv_offs_h[None, :] * k2_stride_h
-
-    m_offs = q_offs_s * m_stride_s
-    d_offs = q_offs_s * d_stride_s
-    do_offs = q_offs_s[:, None] * do_stride_s + qkv_offs_h[None, :] * do_stride_h
-
-    q_mask_s = q_offs_s < seq_len
-    q_mask = q_mask_s[:, None] & qkv_mask_h[None, :]
-    kv2_mask_s = (0 <= kv2_offs_s) & (kv2_offs_s < seq_len)
-    kv2_mask = kv2_mask_s[:, None] & qkv_mask_h[None, :]
-
-    q_tile = tl.load(Q_ptr + q_offs, mask=q_mask).to(compute_dtype)  # [BLOCK_SIZE_Q, HEAD_DIM]
-    k2_tile = tl.load(K2_ptr + kv2_offs, mask=kv2_mask).to(gemm_dtype)  # [KV2, HEAD_DIM]
-    v2_tile = tl.load(V2_ptr + kv2_offs, mask=kv2_mask).to(gemm_dtype)  # [KV2, HEAD_DIM]
-    m_tile = tl.load(M_ptr + m_offs, mask=q_mask_s).to(compute_dtype)  # [BLOCK_SIZE_Q]
-    d_tile = tl.load(D_ptr + d_offs, mask=q_mask_s).to(compute_dtype)  # [BLOCK_SIZE_Q]
-    do_tile = tl.load(do_ptr + do_offs, mask=q_mask).to(gemm_dtype)  # [BLOCK_SIZE_Q, HEAD_DIM]
-
-    # Apply KV2 norm.
-    k2_tile += K2_BIAS
-    v2_tile += V2_BIAS
-    k2_tile = k2_tile.to(gemm_dtype)
-    v2_tile = v2_tile.to(gemm_dtype)
-
-    dq = tl.zeros((BLOCK_SIZE_Q, HEAD_DIM), tl.float32)
-    dk2 = tl.zeros((BLOCK_SIZE_KV2, HEAD_DIM), tl.float32)
-    dv2 = tl.zeros((BLOCK_SIZE_KV2, HEAD_DIM), tl.float32)
-
-    kv1_start = tl.maximum(0, q_start - w1)
-    kv1_end = tl.minimum(seq_len, q_end)
-
-    for kv1_idx in tl.range(kv1_start, kv1_end, num_stages=num_stages):
-        k1_offs = kv1_idx * k1_stride_s + qkv_offs_h * k1_stride_h
-        v1_offs = kv1_idx * v1_stride_s + qkv_offs_h * v1_stride_h
-
-        k1_tile = tl.load(K1_ptr + k1_offs, mask=qkv_mask_h).to(compute_dtype)  # [HEAD_DIM]
-        v1_tile = tl.load(V1_ptr + v1_offs, mask=qkv_mask_h).to(compute_dtype)  # [HEAD_DIM]
-
-        qk1_s = q_tile * (k1_tile[None, :] * softmax_scale)  # [Q, D]
-        qk1_s = qk1_s.to(gemm_dtype)
-
-        qkkT = tl.dot(k2_tile, qk1_s.T, out_dtype=tl.float32)  # [KV2, Q]
-
-        if IS_CAUSAL:
-            qkT_mask = kv2_mask_s[:, None] & q_mask_s[None, :]  # [KV2, Q]
-
-            kv1_local_mask = ((q_offs_s[None, :] - w1) < kv1_idx) & (kv1_idx <= q_offs_s[None, :])  # [KV2, Q]
-            kv2_local_mask = ((q_offs_s[None, :] - w2) < kv2_offs_s[:, None]) & (kv2_offs_s[:, None] <= q_offs_s[None, :])  # [KV2, Q]
-            local_mask = qkT_mask & kv1_local_mask & kv2_local_mask  # [KV2, Q]
-            qkkT = tl.where(local_mask, qkkT, -1.0e38)
-
-        pT = tl.exp(qkkT - m_tile[None, :])  # [KV2, Q]
-
-        if IS_CAUSAL:
-            pT = tl.where(qkT_mask, pT, 0.0)
-
-        do_v1 = do_tile * v1_tile[None, :]  # [Q, D]
-        do_v1 = do_v1.to(gemm_dtype)
-        # pT[KV2, Q] @ do_v1[Q, D] => [KV2, D]
-        dv2 += tl.dot(pT.to(gemm_dtype), do_v1, out_dtype=tl.float32)
-
-        # v2[KV2, D] @ do_v1.T[D, Q] => dpT[KV2, Q]
-        dpT = tl.dot(v2_tile, do_v1.T, out_dtype=tl.float32)
-        dsT = pT * (dpT - d_tile[None, :])  # [KV2, Q]
-
-        if IS_CAUSAL:
-            dsT = tl.where(qkT_mask, dsT, 0.0)
-
-        dsT = dsT.to(gemm_dtype)
-
-        # dsT[KV2, Q] @ qk1_s[Q, D] => dk2[KV2, D]
-        dk2 += tl.dot(dsT, qk1_s, out_dtype=tl.float32)
-
-        k1k2 = k1_tile[None, :] * k2_tile  # [KV2, D]
-        k1k2 = k1k2.to(gemm_dtype)
-        dq += tl.dot(dsT.T, k1k2) # softmax_scale at the end
-
-    # End update derivatives
-    if IS_SECOND_PASS:
-        # load, add
-        prev_dk2 = tl.load(dK2_ptr + kv2_offs, kv2_mask)
-        prev_dv2 = tl.load(dV2_ptr + kv2_offs, kv2_mask)
-        dk2 += prev_dk2
-        dv2 += prev_dv2
-
-    dq *= softmax_scale
-    tl.store(dK2_ptr + kv2_offs, dk2, kv2_mask)
-    tl.store(dV2_ptr + kv2_offs, dv2, kv2_mask)
-    tl.store(dQ_ptr + q_offs, dq, q_mask)
-
-# sliding window trilinear attention
-
+from torch import Tensor
 from torch.autograd import Function
 
-class SlidingTwoSimplicialAttention(Function):
+from simplicial_attention.kernel_utils import (
+    ROT_NONE,
+    ceil_div,
+    extract_bhn_strides,
+    next_power_of_2,
+    prepare_simplicial_inputs,
+    unpack_qkv_shape
+)
+from simplicial_attention.simplicial_mha import SlidingWindowTwoSimplicialMHA as _SlidingWindowTwoSimplicialMHA
 
-    @classmethod
-    def forward(
-        self,
-        ctx,
-        q, k1, k2, v1, v2,
-        w1, w2, causal
-    ):
-        batch, seq_len, heads, dim, dtype, device = *q.shape, q.dtype, q.device
+# fused triton 2-simplicial attention with single-GEMM signed determinant and SO(3) rotary
 
-        assert all([t.is_cuda for t in (q, k1, k2, v1, v2)]), f'for now, only cuda + triton support'
+try:
+    import triton
+    import triton.language as tl
 
-        q, k1, k2, v1, v2 = tuple(t.contiguous() if not is_contiguous(t) else t for t in (q, k1, k2, v1, v2))
+    TRITON_AVAILABLE = True
+except ImportError:
+    triton = None
+    tl = None
 
-        # scale
+    TRITON_AVAILABLE = False
 
-        softmax_scale = dim ** -0.5
+# helpers
 
-        # outputs
+def is_triton_simplicial_available() -> bool:
+    return TRITON_AVAILABLE and torch.cuda.is_available()
 
-        out = torch.empty_like(q)
-        m = torch.empty((batch, heads, seq_len), device = device, dtype = torch.float32)
-
-        # forward kernel
-
-        grid = lambda META: (
-            triton.cdiv(seq_len, META["BLOCK_SIZE_Q"]),
-            batch * heads
-        )
-
-        two_simplicial_attn_fwd_kernel[grid](
-            q,
-            k1,
-            k2,
-            v1,
-            v2,
-            out,
-            m,
-            batch,
-            seq_len,
-            heads,
-            dim,
-            w1,
-            w2,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            q.stride(3),
-            k1.stride(0),
-            k1.stride(1),
-            k1.stride(2),
-            k1.stride(3),
-            k2.stride(0),
-            k2.stride(1),
-            k2.stride(2),
-            k2.stride(3),
-            v1.stride(0),
-            v1.stride(1),
-            v1.stride(2),
-            v1.stride(3),
-            v2.stride(0),
-            v2.stride(1),
-            v2.stride(2),
-            v2.stride(3),
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            out.stride(3),
-            m.stride(0),
-            m.stride(1),
-            m.stride(2),
-            # BLOCK_SIZE_Q: tl.constexpr,
-            # BLOCK_SIZE_KV: tl.constexpr,
-            # HEAD_DIM: tl.constexpr,
-            # INPUT_PRECISION: tl.constexpr,
-            SM_SCALE = softmax_scale,
-            K2_BIAS = 0.,
-            V2_BIAS = 0.,
-            IS_CAUSAL = causal
-        )
-
-        # saving for backwards
-
-        ctx.save_for_backward(q, k1, k2, v1, v2, out, m)
-
-        ctx._saved_variables = (w1, w2, softmax_scale, causal)
-
-        return out
-
-    @classmethod
-    def backward(self, ctx, dout):
-        device = dout.device
-
-        if not is_contiguous(dout):
-            dout = dout.contiguous()
-
-        (
-            q, k1, k2, v1, v2, out, m
-        ) = ctx.saved_tensors
-
-        (
-            w1, w2, softmax_scale, causal
-        ) = ctx._saved_variables
-
-        batch, seq_len, heads, dim = q.shape
-
-        delta = torch.empty_like(m)
-
-        BLOCK_HEADDIM = max(triton.next_power_of_2(dim), 16)
-        BLOCK_SIZE_Q = 64
-
-        # get do * o
-
-        grid = lambda META: (triton.cdiv(seq_len, META["BLOCK"]), batch * heads)
-    
-        backward_preprocess_do_o_dot[grid](
-            out,
-            dout,
-            delta,
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            heads,
-            seq_len,
-            dim,
-            BLOCK = BLOCK_SIZE_Q,
-            BLOCK_HEADDIM = BLOCK_HEADDIM,
-        )
-
-        # setup all d(q|k|v)
-
-        dq = torch.zeros(q.shape, dtype = torch.float32, device = device)
-        dk1 = torch.zeros(k1.shape, dtype = torch.float32, device = device)
-        dk2 = torch.zeros(k2.shape, dtype = torch.float32, device = device)
-        dv1 = torch.zeros(v1.shape, dtype = torch.float32, device = device)
-        dv2 = torch.zeros(v2.shape, dtype = torch.float32, device = device)
-
-        # call kernels
-
-        grid_kv1 = lambda META: (
-            triton.cdiv(seq_len, META["BLOCK_SIZE_KV"]),
-            batch * heads
-        )
-
-        # k1 and v1
-
-        two_simplicial_attn_bwd_kv1_kernel[grid_kv1](
-            q,
-            k1,
-            k2,
-            v1,
-            v2,
-            dout,
-            m,
-            delta,
-            dq,
-            dk1,
-            dv1,
-            batch,
-            seq_len,
-            heads,
-            dim,
-            w1,
-            w2,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            q.stride(3),
-            k1.stride(0),
-            k1.stride(1),
-            k1.stride(2),
-            k1.stride(3),
-            k2.stride(0),
-            k2.stride(1),
-            k2.stride(2),
-            k2.stride(3),
-            v1.stride(0),
-            v1.stride(1),
-            v1.stride(2),
-            v1.stride(3),
-            v2.stride(0),
-            v2.stride(1),
-            v2.stride(2),
-            v2.stride(3),
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            dout.stride(3),
-            m.stride(0),
-            m.stride(1),
-            m.stride(2),
-            delta.stride(0),
-            delta.stride(1),
-            delta.stride(2),
-            dq.stride(0),
-            dq.stride(1),
-            dq.stride(2),
-            dq.stride(3),
-            dk1.stride(0),
-            dk1.stride(1),
-            dk1.stride(2),
-            dk1.stride(3),
-            dv1.stride(0),
-            dv1.stride(1),
-            dv1.stride(2),
-            dv1.stride(3),
-            SM_SCALE = softmax_scale,
-            K2_BIAS = 0.,
-            V2_BIAS = 0.,
-            COMPUTE_DQ = True,
-            is_flipped = False,
-            IS_CAUSAL = causal
-        )
-
-        # k2 and v2
-
-        for is_second_pass in (False, True):
-            grid_kv2 = lambda META: (
-                triton.cdiv(seq_len, META["BLOCK_SIZE_Q"]),
-                batch * heads
-            )
-
-            two_simplicial_attn_bwd_kv2q_kernel[grid_kv2](
-                q,
-                k1,
-                k2,
-                v1,
-                v2,
-                dout,
-                m,
-                delta,
-                dq,
-                dk2,
-                dv2,
-                batch,
-                seq_len,
-                heads,
-                dim,
-                w1,
-                w2,
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                q.stride(3),
-                k1.stride(0),
-                k1.stride(1),
-                k1.stride(2),
-                k1.stride(3),
-                k2.stride(0),
-                k2.stride(1),
-                k2.stride(2),
-                k2.stride(3),
-                v1.stride(0),
-                v1.stride(1),
-                v1.stride(2),
-                v1.stride(3),
-                v2.stride(0),
-                v2.stride(1),
-                v2.stride(2),
-                v2.stride(3),
-                dout.stride(0),
-                dout.stride(1),
-                dout.stride(2),
-                dout.stride(3),
-                m.stride(0),
-                m.stride(1),
-                m.stride(2),
-                delta.stride(0),
-                delta.stride(1),
-                delta.stride(2),
-                dq.stride(0),
-                dq.stride(1),
-                dq.stride(2),
-                dq.stride(3),
-                dk2.stride(0),
-                dk2.stride(1),
-                dk2.stride(2),
-                dk2.stride(3),
-                dv2.stride(0),
-                dv2.stride(1),
-                dv2.stride(2),
-                dv2.stride(3),
-                SM_SCALE = softmax_scale,
-                K2_BIAS = 0.,
-                V2_BIAS = 0.,
-                IS_SECOND_PASS = is_second_pass,
-                IS_CAUSAL = causal,
-            )
-
-        return dq, dk1, dk2, dv1, dv2, None, None, None, None
-
-_sliding_two_simplicial_attn = SlidingTwoSimplicialAttention.apply
-
-# wrapper function with defaults from paper (w1 = 512, w2 = 32)
-
-# ein notation
-
-# b - batch
-# n - sequence length
-# d - head dimension
-# hq - query heads
-# h - key / value heads
-
-def sliding_two_simplicial_attn(
-    q: Tensor,                      # (b n hq d)
-    keys: tuple[Tensor, Tensor],    # (b n h d) * 2
-    values: tuple[Tensor, Tensor],  # (b n h d) * 2
-    w1 = 512,
-    w2 = 32,
-    causal = True,
-    pad_to_multiple_of = 64 # figure out masking within kernel later
-):
-    q_heads, k_heads = q.shape[-2], keys[0].shape[-2]
-    assert divisible_by(q_heads, k_heads)
-    groups = q_heads // k_heads
-
-    k1, k2 = tuple(repeat(t, '... h d -> ... (h g) d', g = groups) for t in keys)
-    v1, v2 = tuple(repeat(t, '... h d -> ... (h g) d', g = groups) for t in values)
-
-    seq_len = q.shape[-2]
-    q_heads, kv_heads = q.shape[1], k1.shape[1]
-
-    assert divisible_by(q_heads, kv_heads)
-    groups = q_heads // kv_heads
-
-    should_pad = exists(pad_to_multiple_of) and pad_to_multiple_of > 0
-
-    if should_pad:
-        orig_seq_len = q.shape[1]
-        q, k1, k2, v1, v2 = tuple(pad_to_multiple(t, pad_to_multiple_of, dim = 1) for t in (q, k1, k2, v1, v2))
-
-    out = _sliding_two_simplicial_attn(
-        q, k1, k2, v1, v2,
-        w1, w2, causal
+def can_use_triton_simplicial(q: Tensor, k1: Tensor, k2: Tensor, v1: Tensor, v2: Tensor) -> bool:
+    return (
+        is_triton_simplicial_available()
+        and all(t.is_cuda and t.dtype == q.dtype and t.ndim == 4 for t in (q, k1, k2, v1, v2))
+        and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and q.shape[-1] > 0
     )
 
-    if should_pad:
-        out = out[:, :orig_seq_len]
+def ensure_last_dim_contiguous(t: Tensor) -> Tensor:
+    return t if t.stride(-1) == 1 else t.contiguous()
 
-    return out
+def strides_bsh(t: Tensor, head_first_dim: bool) -> Tuple[int, int, int]:
+    sb, sh, sn = extract_bhn_strides(t, head_first_dim)
+    return sb, sn, sh
 
-# sliding window two simplicial attention
+def select_triton_blocks(dim: int, dtype: torch.dtype, use_3ch: bool, is_bwd: bool = False) -> Tuple[int, int, int, int]:
+    if dtype == torch.float32 and (use_3ch or is_bwd):
+        return (16, 16, 4, 1)
 
-from simplicial_attention.simplicial_mha import HigherOrderAttention
+    if dim <= 64:
+        return (32, 32, 4, 1) if (use_3ch or is_bwd) else (64, 32, 4, 1)
 
-class SlidingWindowTwoSimplicialMHA(HigherOrderAttention):
-    def __init__(
-        self,
-        *args,
-        w1 = 512,
-        w2 = 32,
-        **kwargs
-    ):
-        assert 'number_key_value_sets' not in kwargs
-        assert 'head_first_dim' not in kwargs
+    if dim <= 128:
+        return (16, 16, 4, 1) if use_3ch else (32, 32, 4, 1)
 
-        attend = partial(sliding_two_simplicial_attn, w1 = w1, w2 = w2, causal = True)
+    return (16, 16, 4, 1)
 
-        super().__init__(
-            *args,
-            number_key_value_sets = 2,
-            head_first_dim = False,
-            attend = attend,
-            **kwargs
+# kernels
+
+if TRITON_AVAILABLE:
+
+    NEG_INF = tl.constexpr(float("-inf"))
+    LOG2E = tl.constexpr(1.4426950408889634)
+
+    _FLOAT_ARGS = frozenset((
+        'sm_scale', 'k2_bias', 'v2_bias',
+        'own_k_bias', 'oth_k_bias', 'own_v_bias', 'oth_v_bias', 'kp_sign'
+    ))
+
+    def _triton_jit(fn):
+        # skip divisibility_16 / equal_to_1 specialization on scalar dims, windows, and strides
+        no_spec = tuple(
+            name for name, p in inspect.signature(fn).parameters.items()
+            if p.annotation is inspect._empty
+            and not name.endswith('_ptr')
+            and name not in _FLOAT_ARGS
         )
+        return triton.jit(do_not_specialize = no_spec)(fn)
+
+    @triton.jit
+    def _make_3ch_indices(p_chunks, d_rest, P_PAD: tl.constexpr):
+        offs_p = tl.arange(0, P_PAD)
+        mask_det = offs_p < p_chunks
+        mask_c0 = offs_p < (p_chunks + d_rest)
+        offs_c0 = tl.where(mask_det, offs_p * 3, p_chunks * 3 + (offs_p - p_chunks))
+        return offs_p, offs_c0, offs_p * 3 + 1, offs_p * 3 + 2, mask_c0, mask_det
+
+    @triton.jit
+    def _rot_dot3(
+        x0, x1, x2,
+        rot_ptr, rot_offs,
+        i0: tl.constexpr, i1: tl.constexpr, i2: tl.constexpr,
+        mask
+    ):
+        r0 = tl.load(rot_ptr + rot_offs + i0, mask = mask, other = 0.0).to(tl.float32)
+        r1 = tl.load(rot_ptr + rot_offs + i1, mask = mask, other = 0.0).to(tl.float32)
+        r2 = tl.load(rot_ptr + rot_offs + i2, mask = mask, other = 0.0).to(tl.float32)
+        return x0 * r0 + x1 * r1 + x2 * r2
+
+    @triton.jit
+    def _apply_rot_3ch(
+        x0, x1, x2,
+        rot_a, rot_b, rot_offs, mask_rot,
+        ROT_MODE: tl.constexpr, INVERSE: tl.constexpr
+    ):
+        if ROT_MODE == 1:
+            cv = tl.load(rot_a + rot_offs, mask = mask_rot, other = 1.0).to(tl.float32)
+            sv = tl.load(rot_b + rot_offs, mask = mask_rot, other = 0.0).to(tl.float32)
+
+            y0 = (x0 * cv + x1 * sv) if INVERSE else (x0 * cv - x1 * sv)
+            y1 = (-x0 * sv + x1 * cv) if INVERSE else (x0 * sv + x1 * cv)
+            return tl.where(mask_rot, y0, x0), tl.where(mask_rot, y1, 0.0), tl.where(mask_rot, x2, 0.0)
+
+        if ROT_MODE == 2:
+            if INVERSE:
+                y0 = _rot_dot3(x0, x1, x2, rot_a, rot_offs, 0, 1, 2, mask_rot)
+                y1 = _rot_dot3(x0, x1, x2, rot_a, rot_offs, 3, 4, 5, mask_rot)
+                y2 = _rot_dot3(x0, x1, x2, rot_a, rot_offs, 6, 7, 8, mask_rot)
+            else:
+                y0 = _rot_dot3(x0, x1, x2, rot_a, rot_offs, 0, 3, 6, mask_rot)
+                y1 = _rot_dot3(x0, x1, x2, rot_a, rot_offs, 1, 4, 7, mask_rot)
+                y2 = _rot_dot3(x0, x1, x2, rot_a, rot_offs, 2, 5, 8, mask_rot)
+
+            return tl.where(mask_rot, y0, x0), tl.where(mask_rot, y1, 0.0), tl.where(mask_rot, y2, 0.0)
+
+        return x0, x1, x2
+
+    @triton.jit
+    def _load_tile_3ch(
+        base, stride_s, rows, mask_r,
+        offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+        bias, rot_a, rot_b, rot_sn, rot_sp,
+        ROT_MODE: tl.constexpr
+    ):
+        m0 = mask_r[:, None] & mask_c0[None, :]
+        m12 = mask_r[:, None] & mask_det[None, :]
+        ptrs = base + rows[:, None] * stride_s
+
+        x0 = tl.load(ptrs + offs_c0[None, :], mask = m0,  other = 0.0).to(tl.float32)
+        x1 = tl.load(ptrs + offs_c1[None, :], mask = m12, other = 0.0).to(tl.float32)
+        x2 = tl.load(ptrs + offs_c2[None, :], mask = m12, other = 0.0).to(tl.float32)
+
+        x0 = tl.where(m0,  x0 + bias, 0.0)
+        x1 = tl.where(m12, x1 + bias, 0.0)
+        x2 = tl.where(m12, x2 + bias, 0.0)
+
+        if ROT_MODE != 0:
+            rot_offs = rows[:, None] * rot_sn + offs_p[None, :] * rot_sp
+            x0, x1, x2 = _apply_rot_3ch(x0, x1, x2, rot_a, rot_b, rot_offs, m12, ROT_MODE, False)
+
+        return x0, x1, x2
+
+    @triton.jit
+    def _load_vec_3ch(
+        base, stride_s, row_idx,
+        offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+        bias, rot_a, rot_b, rot_sn, rot_sp,
+        ROT_MODE: tl.constexpr
+    ):
+        row = base + row_idx * stride_s
+
+        x0 = tl.where(mask_c0,  tl.load(row + offs_c0, mask = mask_c0,  other = 0.0).to(tl.float32) + bias, 0.0)
+        x1 = tl.where(mask_det, tl.load(row + offs_c1, mask = mask_det, other = 0.0).to(tl.float32) + bias, 0.0)
+        x2 = tl.where(mask_det, tl.load(row + offs_c2, mask = mask_det, other = 0.0).to(tl.float32) + bias, 0.0)
+
+        if ROT_MODE != 0:
+            rot_offs = row_idx * rot_sn + offs_p * rot_sp
+            x0, x1, x2 = _apply_rot_3ch(x0, x1, x2, rot_a, rot_b, rot_offs, mask_det, ROT_MODE, False)
+
+        return x0[None, :], x1[None, :], x2[None, :]
+
+    @triton.jit
+    def _combine_3ch(a0, a1, a2, b0, b1, b2, mask_det_2d, cross_sign, USE_DET: tl.constexpr):
+        if USE_DET:
+            u0 = tl.where(mask_det_2d, cross_sign * (a1 * b2 - a2 * b1), a0 * b0)
+            u1 = cross_sign * (a2 * b0 - a0 * b2)
+            u2 = cross_sign * (a0 * b1 - a1 * b0)
+            return u0, u1, u2
+
+        return a0 * b0, a1 * b1, a2 * b2
+
+    @triton.jit
+    def _dot_3ch_t(a0, a1, a2, b0, b1, b2):
+        dt = a0.dtype
+        return (
+            tl.dot(a0, tl.trans(b0.to(dt)), out_dtype = tl.float32, input_precision = "ieee")
+            + tl.dot(a1, tl.trans(b1.to(dt)), out_dtype = tl.float32, input_precision = "ieee")
+            + tl.dot(a2, tl.trans(b2.to(dt)), out_dtype = tl.float32, input_precision = "ieee")
+        )
+
+    @triton.jit
+    def _store_tile_3ch_unrot(
+        dst, stride_s, g0, g1, g2, scale, rows, mask_r,
+        offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+        rot_a, rot_b, rot_sn, rot_sp,
+        ROT_MODE: tl.constexpr
+    ):
+        g0 = g0 * scale
+        g1 = g1 * scale
+        g2 = g2 * scale
+
+        m0 = mask_r[:, None] & mask_c0[None, :]
+        m12 = mask_r[:, None] & mask_det[None, :]
+
+        if ROT_MODE != 0:
+            rot_offs = rows[:, None] * rot_sn + offs_p[None, :] * rot_sp
+            g0, g1, g2 = _apply_rot_3ch(g0, g1, g2, rot_a, rot_b, rot_offs, m12, ROT_MODE, True)
+
+        out_dt = dst.dtype.element_ty
+        ptrs = dst + rows[:, None] * stride_s
+
+        tl.store(ptrs + offs_c0[None, :], g0.to(out_dt), mask = m0)
+        tl.store(ptrs + offs_c1[None, :], g1.to(out_dt), mask = m12)
+        tl.store(ptrs + offs_c2[None, :], g2.to(out_dt), mask = m12)
+
+    # forward
+
+    @_triton_jit
+    def two_simplicial_attn_fwd_kernel(
+        Q_ptr, K1_ptr, K2_ptr, V1_ptr, V2_ptr, O_ptr, M_ptr, RotA_ptr, RotB_ptr,
+        seq_len, num_heads, kv_heads, head_dim, p_chunks, d_rest,
+        w1_l, w1_r, w2_l, w2_r,
+        q_sb, q_sn, q_sh,
+        k1_sb, k1_sn, k1_sh,
+        k2_sb, k2_sn, k2_sh,
+        v1_sb, v1_sn, v1_sh,
+        v2_sb, v2_sn, v2_sh,
+        o_sb, o_sn, o_sh,
+        rot_sb, rot_sn, rot_sp,
+        sm_scale, k2_bias, v2_bias,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_KV: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        P_PAD: tl.constexpr,
+        USE_DET: tl.constexpr,
+        ROT_MODE: tl.constexpr
+    ):
+        gemm_dt = Q_ptr.dtype.element_ty
+
+        q_start = tl.program_id(0) * BLOCK_Q
+        bhq = tl.program_id(1)
+        b = bhq // num_heads
+        hq = bhq % num_heads
+        hkv = hq // (num_heads // kv_heads)
+
+        Q_base  = Q_ptr  + b * q_sb  + hq  * q_sh
+        K1_base = K1_ptr + b * k1_sb + hkv * k1_sh
+        K2_base = K2_ptr + b * k2_sb + hkv * k2_sh
+        V1_base = V1_ptr + b * v1_sb + hkv * v1_sh
+        V2_base = V2_ptr + b * v2_sb + hkv * v2_sh
+        O_base  = O_ptr  + b * o_sb  + hq  * o_sh
+        M_base  = M_ptr  + bhq * seq_len
+
+        RotA_b = RotA_ptr + b * rot_sb
+        RotB_b = RotB_ptr + b * rot_sb
+
+        q_offs = q_start + tl.arange(0, BLOCK_Q)
+        q_mask = q_offs < seq_len
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < head_dim
+        q_mask_sd = q_mask[:, None] & mask_d[None, :]
+
+        # queries
+
+        if USE_DET or ROT_MODE != 0:
+            offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det = _make_3ch_indices(p_chunks, d_rest, P_PAD)
+            q0, q1, q2 = _load_tile_3ch(
+                Q_base, q_sn, q_offs, q_mask,
+                offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                0.0, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+            )
+        else:
+            q_tile = tl.load(Q_base + q_offs[:, None] * q_sn + offs_d[None, :], mask = q_mask_sd, other = 0.0).to(tl.float32)
+
+        # online softmax state
+
+        m_i = tl.full((BLOCK_Q,), NEG_INF, dtype = tl.float32)
+        l_i = tl.zeros((BLOCK_Q,), dtype = tl.float32)
+        acc = tl.zeros((BLOCK_Q, BLOCK_D), dtype = tl.float32)
+
+        scale_log2 = sm_scale * LOG2E
+        q_end = tl.minimum(seq_len, q_start + BLOCK_Q)
+        kv1_lo = tl.maximum(0, q_start - w1_l)
+        kv1_hi = tl.minimum(seq_len, (q_end - 1) + w1_r + 1)
+
+        for kv1_idx in range(kv1_lo, kv1_hi):
+            q_act_lo = tl.maximum(q_start, kv1_idx - w1_r)
+            q_act_hi = tl.minimum(q_end - 1, kv1_idx + w1_l)
+
+            if USE_DET or ROT_MODE != 0:
+                k1_0, k1_1, k1_2 = _load_vec_3ch(
+                    K1_base, k1_sn, kv1_idx,
+                    offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                    0.0, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+                )
+                u0, u1, u2 = _combine_3ch(q0, q1, q2, k1_0, k1_1, k1_2, mask_det[None, :], 1.0, USE_DET)
+                u0, u1, u2 = u0.to(gemm_dt), u1.to(gemm_dt), u2.to(gemm_dt)
+            else:
+                k1_vec = tl.load(K1_base + kv1_idx * k1_sn + offs_d, mask = mask_d, other = 0.0).to(tl.float32)
+                qk1 = (q_tile * k1_vec[None, :]).to(gemm_dt)
+
+            v1_vec = tl.load(V1_base + kv1_idx * v1_sn + offs_d, mask = mask_d, other = 0.0).to(tl.float32)
+            kv1_ok = q_mask & (kv1_idx >= q_offs - w1_l) & (kv1_idx <= q_offs + w1_r)
+
+            kv2_lo = tl.maximum(0, q_act_lo - w2_l)
+            kv2_hi = tl.minimum(seq_len, q_act_hi + w2_r + 1)
+
+            for kv2_start in range(kv2_lo, kv2_hi, BLOCK_KV):
+                kv2_offs = kv2_start + tl.arange(0, BLOCK_KV)
+                kv2_mask = kv2_offs < seq_len
+                kv2_mask_sd = kv2_mask[:, None] & mask_d[None, :]
+
+                if USE_DET or ROT_MODE != 0:
+                    k2_0, k2_1, k2_2 = _load_tile_3ch(
+                        K2_base, k2_sn, kv2_offs, kv2_mask,
+                        offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                        k2_bias, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+                    )
+                    qk = _dot_3ch_t(u0, u1, u2, k2_0, k2_1, k2_2)
+                else:
+                    k2_raw = tl.load(K2_base + kv2_offs[:, None] * k2_sn + offs_d[None, :], mask = kv2_mask_sd, other = 0.0).to(tl.float32)
+                    k2_tile = tl.where(kv2_mask_sd, k2_raw + k2_bias, 0.0)
+                    qk = tl.dot(qk1, tl.trans(k2_tile.to(gemm_dt)), out_dtype = tl.float32, input_precision = "ieee")
+
+                # online softmax merge
+
+                kv2_ok = kv2_mask[None, :] & (kv2_offs[None, :] >= q_offs[:, None] - w2_l) & (kv2_offs[None, :] <= q_offs[:, None] + w2_r)
+                valid = kv1_ok[:, None] & kv2_ok
+                qk = tl.where(valid, qk * scale_log2, NEG_INF)
+
+                m_ij = tl.maximum(m_i, tl.max(qk, axis = 1))
+                m_safe = tl.where(m_ij == NEG_INF, 0.0, m_ij)
+                p = tl.where(valid, tl.exp2(tl.where(valid, qk - m_safe[:, None], NEG_INF)), 0.0)
+                alpha = tl.where(m_i == NEG_INF, 0.0, tl.exp2(tl.where(m_i == NEG_INF, NEG_INF, m_i - m_safe)))
+
+                l_i = l_i * alpha + tl.sum(p, axis = 1)
+                acc = acc * alpha[:, None]
+
+                v2_raw = tl.load(V2_base + kv2_offs[:, None] * v2_sn + offs_d[None, :], mask = kv2_mask_sd, other = 0.0).to(tl.float32)
+                v2_tile = tl.where(kv2_mask_sd, v2_raw + v2_bias, 0.0)
+                v12 = (v1_vec[None, :] * v2_tile).to(gemm_dt)
+
+                acc += tl.dot(p.to(gemm_dt), v12, out_dtype = tl.float32, input_precision = "ieee")
+                m_i = m_ij
+
+        # store output and logsumexp
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / tl.where(l_i > 0.0, l_i, 1.0), 0.0)
+        out = tl.where(q_mask_sd, acc * inv_l[:, None], 0.0)
+        lse = tl.where(l_i > 0.0, m_i + tl.log2(tl.where(l_i > 0.0, l_i, 1.0)), NEG_INF)
+
+        tl.store(O_base + q_offs[:, None] * o_sn + offs_d[None, :], out.to(O_ptr.dtype.element_ty), mask = q_mask_sd)
+        tl.store(M_base + q_offs, lse, mask = q_mask)
+
+    # backward delta
+
+    @_triton_jit
+    def backward_preprocess_do_o_dot(
+        O_ptr, DO_ptr, D_ptr,
+        o_sb, o_sn, o_sh,
+        do_sb, do_sn, do_sh,
+        num_heads, seq_len, head_dim,
+        BLOCK: tl.constexpr,
+        BLOCK_D: tl.constexpr
+    ):
+        bhq = tl.program_id(1)
+        b = bhq // num_heads
+        h = bhq % num_heads
+
+        offs_m = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_m = offs_m < seq_len
+        mask = mask_m[:, None] & (offs_d[None, :] < head_dim)
+
+        o  = tl.load(O_ptr  + b * o_sb  + h * o_sh  + offs_m[:, None] * o_sn  + offs_d[None, :], mask = mask, other = 0.0).to(tl.float32)
+        do = tl.load(DO_ptr + b * do_sb + h * do_sh + offs_m[:, None] * do_sn + offs_d[None, :], mask = mask, other = 0.0).to(tl.float32)
+
+        tl.store(D_ptr + bhq * seq_len + offs_m, tl.sum(o * do, axis = 1), mask = mask_m)
+
+    # backward dq
+
+    @_triton_jit
+    def two_simplicial_attn_bwd_dq_kernel(
+        Q_ptr, K1_ptr, K2_ptr, V1_ptr, V2_ptr, DO_ptr, M_ptr, D_ptr, DQ_ptr, RotA_ptr, RotB_ptr,
+        seq_len, num_heads, kv_heads, head_dim, p_chunks, d_rest,
+        w1_l, w1_r, w2_l, w2_r,
+        q_sb, q_sn, q_sh,
+        k1_sb, k1_sn, k1_sh,
+        k2_sb, k2_sn, k2_sh,
+        v1_sb, v1_sn, v1_sh,
+        v2_sb, v2_sn, v2_sh,
+        do_sb, do_sn, do_sh,
+        dq_sb, dq_sn, dq_sh,
+        rot_sb, rot_sn, rot_sp,
+        sm_scale, k2_bias, v2_bias,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_KV: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        P_PAD: tl.constexpr,
+        USE_DET: tl.constexpr,
+        ROT_MODE: tl.constexpr
+    ):
+        gemm_dt = Q_ptr.dtype.element_ty
+
+        q_start = tl.program_id(0) * BLOCK_Q
+        bhq = tl.program_id(1)
+        b = bhq // num_heads
+        hq = bhq % num_heads
+        hkv = hq // (num_heads // kv_heads)
+
+        Q_base  = Q_ptr  + b * q_sb  + hq  * q_sh
+        K1_base = K1_ptr + b * k1_sb + hkv * k1_sh
+        K2_base = K2_ptr + b * k2_sb + hkv * k2_sh
+        V1_base = V1_ptr + b * v1_sb + hkv * v1_sh
+        V2_base = V2_ptr + b * v2_sb + hkv * v2_sh
+        DO_base = DO_ptr + b * do_sb + hq  * do_sh
+        DQ_base = DQ_ptr + b * dq_sb + hq  * dq_sh
+
+        RotA_b = RotA_ptr + b * rot_sb
+        RotB_b = RotB_ptr + b * rot_sb
+
+        q_offs = q_start + tl.arange(0, BLOCK_Q)
+        q_mask = q_offs < seq_len
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < head_dim
+        q_mask_sd = q_mask[:, None] & mask_d[None, :]
+
+        do_tile = tl.load(DO_base + q_offs[:, None] * do_sn + offs_d[None, :], mask = q_mask_sd, other = 0.0).to(tl.float32)
+        m_vec = tl.load(M_ptr + bhq * seq_len + q_offs, mask = q_mask, other = 0.0).to(tl.float32)
+        d_vec = tl.load(D_ptr + bhq * seq_len + q_offs, mask = q_mask, other = 0.0).to(tl.float32)
+
+        if USE_DET or ROT_MODE != 0:
+            offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det = _make_3ch_indices(p_chunks, d_rest, P_PAD)
+            q0, q1, q2 = _load_tile_3ch(
+                Q_base, q_sn, q_offs, q_mask,
+                offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                0.0, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+            )
+            dq0 = tl.zeros((BLOCK_Q, P_PAD), dtype = tl.float32)
+            dq1 = tl.zeros((BLOCK_Q, P_PAD), dtype = tl.float32)
+            dq2 = tl.zeros((BLOCK_Q, P_PAD), dtype = tl.float32)
+        else:
+            q_tile = tl.load(Q_base + q_offs[:, None] * q_sn + offs_d[None, :], mask = q_mask_sd, other = 0.0).to(tl.float32)
+            dq = tl.zeros((BLOCK_Q, BLOCK_D), dtype = tl.float32)
+
+        scale_log2 = sm_scale * LOG2E
+        q_end = tl.minimum(seq_len, q_start + BLOCK_Q)
+        kv1_lo = tl.maximum(0, q_start - w1_l)
+        kv1_hi = tl.minimum(seq_len, (q_end - 1) + w1_r + 1)
+
+        for kv1_idx in range(kv1_lo, kv1_hi):
+            q_act_lo = tl.maximum(q_start, kv1_idx - w1_r)
+            q_act_hi = tl.minimum(q_end - 1, kv1_idx + w1_l)
+
+            if USE_DET or ROT_MODE != 0:
+                k1_0, k1_1, k1_2 = _load_vec_3ch(
+                    K1_base, k1_sn, kv1_idx,
+                    offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                    0.0, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+                )
+                u0, u1, u2 = _combine_3ch(q0, q1, q2, k1_0, k1_1, k1_2, mask_det[None, :], 1.0, USE_DET)
+                u0, u1, u2 = u0.to(gemm_dt), u1.to(gemm_dt), u2.to(gemm_dt)
+            else:
+                k1_vec = tl.load(K1_base + kv1_idx * k1_sn + offs_d, mask = mask_d, other = 0.0).to(tl.float32)
+                qk1 = (q_tile * k1_vec[None, :]).to(gemm_dt)
+
+            v1_vec = tl.load(V1_base + kv1_idx * v1_sn + offs_d, mask = mask_d, other = 0.0).to(tl.float32)
+            do_v1 = (do_tile * v1_vec[None, :]).to(gemm_dt)
+            kv1_ok = q_mask & (kv1_idx >= q_offs - w1_l) & (kv1_idx <= q_offs + w1_r)
+
+            kv2_lo = tl.maximum(0, q_act_lo - w2_l)
+            kv2_hi = tl.minimum(seq_len, q_act_hi + w2_r + 1)
+
+            for kv2_start in range(kv2_lo, kv2_hi, BLOCK_KV):
+                kv2_offs = kv2_start + tl.arange(0, BLOCK_KV)
+                kv2_mask = kv2_offs < seq_len
+                kv2_mask_sd = kv2_mask[:, None] & mask_d[None, :]
+
+                if USE_DET or ROT_MODE != 0:
+                    k2_0, k2_1, k2_2 = _load_tile_3ch(
+                        K2_base, k2_sn, kv2_offs, kv2_mask,
+                        offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                        k2_bias, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+                    )
+                    qk = _dot_3ch_t(u0, u1, u2, k2_0, k2_1, k2_2)
+                else:
+                    k2_raw = tl.load(K2_base + kv2_offs[:, None] * k2_sn + offs_d[None, :], mask = kv2_mask_sd, other = 0.0).to(tl.float32)
+                    k2_tile = tl.where(kv2_mask_sd, k2_raw + k2_bias, 0.0)
+                    qk = tl.dot(qk1, tl.trans(k2_tile.to(gemm_dt)), out_dtype = tl.float32, input_precision = "ieee")
+
+                v2_raw = tl.load(V2_base + kv2_offs[:, None] * v2_sn + offs_d[None, :], mask = kv2_mask_sd, other = 0.0).to(tl.float32)
+                v2_tile = tl.where(kv2_mask_sd, v2_raw + v2_bias, 0.0)
+                dp = tl.dot(do_v1, tl.trans(v2_tile.to(gemm_dt)), out_dtype = tl.float32, input_precision = "ieee")
+
+                kv2_ok = kv2_mask[None, :] & (kv2_offs[None, :] >= q_offs[:, None] - w2_l) & (kv2_offs[None, :] <= q_offs[:, None] + w2_r)
+                valid = kv1_ok[:, None] & kv2_ok
+
+                p = tl.where(valid, tl.exp2(tl.where(valid, qk * scale_log2 - m_vec[:, None], NEG_INF)), 0.0)
+                ds = tl.where(valid, p * (dp - d_vec[:, None]), 0.0).to(gemm_dt)
+
+                if USE_DET or ROT_MODE != 0:
+                    # k1 x k2 = -(k2 x k1)
+                    w0, w1, w2 = _combine_3ch(k2_0, k2_1, k2_2, k1_0, k1_1, k1_2, mask_det[None, :], -1.0, USE_DET)
+                    dq0 += tl.dot(ds, w0.to(gemm_dt), out_dtype = tl.float32, input_precision = "ieee")
+                    dq1 += tl.dot(ds, w1.to(gemm_dt), out_dtype = tl.float32, input_precision = "ieee")
+                    dq2 += tl.dot(ds, w2.to(gemm_dt), out_dtype = tl.float32, input_precision = "ieee")
+                else:
+                    k1k2 = (k1_vec[None, :] * k2_tile).to(gemm_dt)
+                    dq += tl.dot(ds, k1k2, out_dtype = tl.float32, input_precision = "ieee")
+
+        if USE_DET or ROT_MODE != 0:
+            _store_tile_3ch_unrot(
+                DQ_base, dq_sn, dq0, dq1, dq2, sm_scale, q_offs, q_mask,
+                offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+            )
+        else:
+            tl.store(DQ_base + q_offs[:, None] * dq_sn + offs_d[None, :], (dq * sm_scale).to(DQ_ptr.dtype.element_ty), mask = q_mask_sd)
+
+    # backward dkv (dk1/dv1 with kp_sign = +1, dk2/dv2 with kp_sign = -1)
+
+    @_triton_jit
+    def two_simplicial_attn_bwd_dkv_kernel(
+        Q_ptr, K_own_ptr, K_oth_ptr, V_own_ptr, V_oth_ptr, DO_ptr, M_ptr, D_ptr,
+        DK_own_ptr, DV_own_ptr, RotA_ptr, RotB_ptr,
+        seq_len, num_heads, kv_heads, head_dim, p_chunks, d_rest,
+        w_own_l, w_own_r, w_oth_l, w_oth_r,
+        q_sb, q_sn, q_sh,
+        ko_sb, ko_sn, ko_sh,
+        kt_sb, kt_sn, kt_sh,
+        vo_sb, vo_sn, vo_sh,
+        vt_sb, vt_sn, vt_sh,
+        do_sb, do_sn, do_sh,
+        dko_sb, dko_sn, dko_sh,
+        dvo_sb, dvo_sn, dvo_sh,
+        rot_sb, rot_sn, rot_sp,
+        sm_scale, own_k_bias, oth_k_bias, own_v_bias, oth_v_bias, kp_sign,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_KV: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        P_PAD: tl.constexpr,
+        USE_DET: tl.constexpr,
+        ROT_MODE: tl.constexpr
+    ):
+        gemm_dt = Q_ptr.dtype.element_ty
+
+        kv_start = tl.program_id(0) * BLOCK_KV
+        bhkv = tl.program_id(1)
+        b = bhkv // kv_heads
+        hkv = bhkv % kv_heads
+        group_size = num_heads // kv_heads
+
+        K_own_b  = K_own_ptr  + b * ko_sb  + hkv * ko_sh
+        K_oth_b  = K_oth_ptr  + b * kt_sb  + hkv * kt_sh
+        V_own_b  = V_own_ptr  + b * vo_sb  + hkv * vo_sh
+        V_oth_b  = V_oth_ptr  + b * vt_sb  + hkv * vt_sh
+        DK_own_b = DK_own_ptr + b * dko_sb + hkv * dko_sh
+        DV_own_b = DV_own_ptr + b * dvo_sb + hkv * dvo_sh
+
+        RotA_b = RotA_ptr + b * rot_sb
+        RotB_b = RotB_ptr + b * rot_sb
+
+        kv_offs = kv_start + tl.arange(0, BLOCK_KV)
+        kv_mask = kv_offs < seq_len
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < head_dim
+        kv_mask_sd = kv_mask[:, None] & mask_d[None, :]
+
+        v_own_raw = tl.load(V_own_b + kv_offs[:, None] * vo_sn + offs_d[None, :], mask = kv_mask_sd, other = 0.0).to(tl.float32)
+        v_own_tile = tl.where(kv_mask_sd, v_own_raw + own_v_bias, 0.0)
+        dv = tl.zeros((BLOCK_KV, BLOCK_D), dtype = tl.float32)
+
+        if USE_DET or ROT_MODE != 0:
+            offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det = _make_3ch_indices(p_chunks, d_rest, P_PAD)
+            ko0, ko1, ko2 = _load_tile_3ch(
+                K_own_b, ko_sn, kv_offs, kv_mask,
+                offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                own_k_bias, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+            )
+            dk0 = tl.zeros((BLOCK_KV, P_PAD), dtype = tl.float32)
+            dk1 = tl.zeros((BLOCK_KV, P_PAD), dtype = tl.float32)
+            dk2 = tl.zeros((BLOCK_KV, P_PAD), dtype = tl.float32)
+        else:
+            k_own_raw = tl.load(K_own_b + kv_offs[:, None] * ko_sn + offs_d[None, :], mask = kv_mask_sd, other = 0.0).to(tl.float32)
+            k_own_tile = tl.where(kv_mask_sd, k_own_raw + own_k_bias, 0.0)
+            dk = tl.zeros((BLOCK_KV, BLOCK_D), dtype = tl.float32)
+
+        scale_log2 = sm_scale * LOG2E
+        kv_end = tl.minimum(seq_len, kv_start + BLOCK_KV)
+        k_oth_lo = tl.maximum(0, kv_start - w_own_r - w_oth_l)
+        k_oth_hi = tl.minimum(seq_len, (kv_end - 1) + w_own_l + w_oth_r + 1)
+
+        for k_oth_idx in range(k_oth_lo, k_oth_hi):
+            q_lo = tl.maximum(0, tl.maximum(kv_start - w_own_r, k_oth_idx - w_oth_r))
+            q_hi = tl.minimum(seq_len, tl.minimum((kv_end - 1) + w_own_l, k_oth_idx + w_oth_l) + 1)
+
+            if USE_DET or ROT_MODE != 0:
+                kt0, kt1, kt2 = _load_vec_3ch(
+                    K_oth_b, kt_sn, k_oth_idx,
+                    offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                    oth_k_bias, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+                )
+                kp0, kp1, kp2 = _combine_3ch(ko0, ko1, ko2, kt0, kt1, kt2, mask_det[None, :], kp_sign, USE_DET)
+                kp0, kp1, kp2 = kp0.to(gemm_dt), kp1.to(gemm_dt), kp2.to(gemm_dt)
+            else:
+                k_oth_raw = tl.load(K_oth_b + k_oth_idx * kt_sn + offs_d, mask = mask_d, other = 0.0).to(tl.float32)
+                k_oth_vec = tl.where(mask_d, k_oth_raw + oth_k_bias, 0.0)
+                k_prod = (k_own_tile * k_oth_vec[None, :]).to(gemm_dt)
+
+            v_oth_raw = tl.load(V_oth_b + k_oth_idx * vt_sn + offs_d, mask = mask_d, other = 0.0).to(tl.float32)
+            v_oth_vec = tl.where(mask_d, v_oth_raw + oth_v_bias, 0.0)
+            v_prod = (v_own_tile * v_oth_vec[None, :]).to(gemm_dt)
+
+            for g in range(0, group_size):
+                hq = hkv * group_size + g
+                bhq = b * num_heads + hq
+
+                Q_base  = Q_ptr  + b * q_sb  + hq * q_sh
+                DO_base = DO_ptr + b * do_sb + hq * do_sh
+
+                for q_start in range(q_lo, q_hi, BLOCK_Q):
+                    q_offs = q_start + tl.arange(0, BLOCK_Q)
+                    q_mask = q_offs < seq_len
+                    q_mask_sd = q_mask[:, None] & mask_d[None, :]
+
+                    m_vec = tl.load(M_ptr + bhq * seq_len + q_offs, mask = q_mask, other = 0.0).to(tl.float32)
+                    d_vec = tl.load(D_ptr + bhq * seq_len + q_offs, mask = q_mask, other = 0.0).to(tl.float32)
+                    do_tile = tl.load(DO_base + q_offs[:, None] * do_sn + offs_d[None, :], mask = q_mask_sd, other = 0.0).to(tl.float32)
+
+                    if USE_DET or ROT_MODE != 0:
+                        q0, q1, q2 = _load_tile_3ch(
+                            Q_base, q_sn, q_offs, q_mask,
+                            offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                            0.0, RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+                        )
+                        sT = _dot_3ch_t(kp0, kp1, kp2, q0, q1, q2)
+                    else:
+                        q_tile = tl.load(Q_base + q_offs[:, None] * q_sn + offs_d[None, :], mask = q_mask_sd, other = 0.0).to(tl.float32)
+                        sT = tl.dot(k_prod, tl.trans(q_tile.to(gemm_dt)), out_dtype = tl.float32, input_precision = "ieee")
+
+                    dpT = tl.dot(v_prod, tl.trans(do_tile.to(gemm_dt)), out_dtype = tl.float32, input_precision = "ieee")
+
+                    own_ok = kv_mask[:, None] & (kv_offs[:, None] >= q_offs[None, :] - w_own_l) & (kv_offs[:, None] <= q_offs[None, :] + w_own_r)
+                    oth_ok = q_mask[None, :] & (k_oth_idx >= q_offs[None, :] - w_oth_l) & (k_oth_idx <= q_offs[None, :] + w_oth_r)
+                    valid = own_ok & oth_ok
+
+                    pT = tl.where(valid, tl.exp2(tl.where(valid, sT * scale_log2 - m_vec[None, :], NEG_INF)), 0.0)
+                    dsT = tl.where(valid, pT * (dpT - d_vec[None, :]), 0.0).to(gemm_dt)
+
+                    do_v_oth = (do_tile * v_oth_vec[None, :]).to(gemm_dt)
+                    dv += tl.dot(pT.to(gemm_dt), do_v_oth, out_dtype = tl.float32, input_precision = "ieee")
+
+                    if USE_DET or ROT_MODE != 0:
+                        # dk1 uses k2 x q = -(q x k2); dk2 uses q x k1
+                        qm0, qm1, qm2 = _combine_3ch(q0, q1, q2, kt0, kt1, kt2, mask_det[None, :], -kp_sign, USE_DET)
+                        dk0 += tl.dot(dsT, qm0.to(gemm_dt), out_dtype = tl.float32, input_precision = "ieee")
+                        dk1 += tl.dot(dsT, qm1.to(gemm_dt), out_dtype = tl.float32, input_precision = "ieee")
+                        dk2 += tl.dot(dsT, qm2.to(gemm_dt), out_dtype = tl.float32, input_precision = "ieee")
+                    else:
+                        q_k_oth = (q_tile * k_oth_vec[None, :]).to(gemm_dt)
+                        dk += tl.dot(dsT, q_k_oth, out_dtype = tl.float32, input_precision = "ieee")
+
+        # store dv and dk
+
+        tl.store(DV_own_b + kv_offs[:, None] * dvo_sn + offs_d[None, :], dv.to(DV_own_ptr.dtype.element_ty), mask = kv_mask_sd)
+
+        if USE_DET or ROT_MODE != 0:
+            _store_tile_3ch_unrot(
+                DK_own_b, dko_sn, dk0, dk1, dk2, sm_scale, kv_offs, kv_mask,
+                offs_p, offs_c0, offs_c1, offs_c2, mask_c0, mask_det,
+                RotA_b, RotB_b, rot_sn, rot_sp, ROT_MODE
+            )
+        else:
+            tl.store(DK_own_b + kv_offs[:, None] * dko_sn + offs_d[None, :], (dk * sm_scale).to(DK_own_ptr.dtype.element_ty), mask = kv_mask_sd)
+
+# autograd
+
+class SlidingTwoSimplicialAttention(Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q, k1, k2, v1, v2,
+        rot_a, rot_b, rot_mode, rot_strides,
+        w1_bounds, w2_bounds,
+        scale, use_determinant, k2_bias, v2_bias, head_first_dim
+    ):
+        assert TRITON_AVAILABLE, 'triton is required'
+
+        q, k1, k2, v1, v2 = tuple(ensure_last_dim_contiguous(t) for t in (q, k1, k2, v1, v2))
+        batch, heads, kv_heads, seq_len, dim = unpack_qkv_shape(q, k1, head_first_dim)
+
+        out = torch.empty_like(q)
+        m = torch.empty((batch, heads, seq_len), device = q.device, dtype = torch.float32)
+
+        if seq_len == 0:
+            ctx.save_for_backward(q, k1, k2, v1, v2, out, m, rot_a, rot_b)
+            ctx.meta = (rot_mode, rot_strides, w1_bounds, w2_bounds, scale, use_determinant, k2_bias, v2_bias, head_first_dim)
+            return out
+
+        p_chunks, d_rest = dim // 3, dim % 3
+        block_d = max(next_power_of_2(dim), 16)
+        p_pad = max(next_power_of_2(p_chunks + d_rest), 16)
+        use_3ch = use_determinant or rot_mode != ROT_NONE
+        block_q, block_kv, num_warps, num_stages = select_triton_blocks(dim, q.dtype, use_3ch)
+
+        grid = (ceil_div(seq_len, block_q), batch * heads)
+
+        two_simplicial_attn_fwd_kernel[grid](
+            q, k1, k2, v1, v2, out, m, rot_a, rot_b,
+            seq_len, heads, kv_heads, dim, p_chunks, d_rest,
+            *w1_bounds, *w2_bounds,
+            *strides_bsh(q, head_first_dim),
+            *strides_bsh(k1, head_first_dim),
+            *strides_bsh(k2, head_first_dim),
+            *strides_bsh(v1, head_first_dim),
+            *strides_bsh(v2, head_first_dim),
+            *strides_bsh(out, head_first_dim),
+            *rot_strides,
+            scale, k2_bias, v2_bias,
+            BLOCK_Q = block_q,
+            BLOCK_KV = block_kv,
+            BLOCK_D = block_d,
+            P_PAD = p_pad,
+            USE_DET = use_determinant,
+            ROT_MODE = rot_mode,
+            num_warps = num_warps,
+            num_stages = num_stages
+        )
+
+        ctx.save_for_backward(q, k1, k2, v1, v2, out, m, rot_a, rot_b)
+        ctx.meta = (rot_mode, rot_strides, w1_bounds, w2_bounds, scale, use_determinant, k2_bias, v2_bias, head_first_dim)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, k1, k2, v1, v2, out, m, rot_a, rot_b = ctx.saved_tensors
+        rot_mode, rot_strides, w1_bounds, w2_bounds, scale, use_determinant, k2_bias, v2_bias, head_first_dim = ctx.meta
+        need_q, need_k1, need_k2, need_v1, need_v2 = ctx.needs_input_grad[:5]
+
+        batch, heads, kv_heads, seq_len, dim = unpack_qkv_shape(q, k1, head_first_dim)
+
+        if seq_len == 0 or not any((need_q, need_k1, need_k2, need_v1, need_v2)):
+            grads = tuple(torch.empty_like(t) if n else None for t, n in zip((q, k1, k2, v1, v2), (need_q, need_k1, need_k2, need_v1, need_v2)))
+            return (*grads, *((None,) * 11))
+
+        dout = ensure_last_dim_contiguous(dout.to(q.dtype))
+
+        p_chunks, d_rest = dim // 3, dim % 3
+        block_d = max(next_power_of_2(dim), 16)
+        p_pad = max(next_power_of_2(p_chunks + d_rest), 16)
+        use_3ch = use_determinant or rot_mode != ROT_NONE
+        block_q, block_kv, num_warps, num_stages = select_triton_blocks(dim, q.dtype, use_3ch, is_bwd = True)
+
+        q_st, k1_st, k2_st, v1_st, v2_st, o_st, do_st = (strides_bsh(t, head_first_dim) for t in (q, k1, k2, v1, v2, out, dout))
+
+        kernel_kw = dict(
+            BLOCK_Q = block_q,
+            BLOCK_KV = block_kv,
+            BLOCK_D = block_d,
+            P_PAD = p_pad,
+            USE_DET = use_determinant,
+            ROT_MODE = rot_mode,
+            num_warps = num_warps,
+            num_stages = num_stages
+        )
+
+        # delta preprocess
+
+        delta = torch.empty_like(m)
+        backward_preprocess_do_o_dot[(ceil_div(seq_len, 64), batch * heads)](
+            out, dout, delta,
+            *o_st, *do_st,
+            heads, seq_len, dim,
+            BLOCK = 64,
+            BLOCK_D = block_d
+        )
+
+        dq = dk1 = dk2 = dv1 = dv2 = None
+
+        # dq
+
+        if need_q:
+            dq = torch.empty_like(q)
+            two_simplicial_attn_bwd_dq_kernel[(ceil_div(seq_len, block_q), batch * heads)](
+                q, k1, k2, v1, v2, dout, m, delta, dq, rot_a, rot_b,
+                seq_len, heads, kv_heads, dim, p_chunks, d_rest,
+                *w1_bounds, *w2_bounds,
+                *q_st, *k1_st, *k2_st, *v1_st, *v2_st, *do_st, *strides_bsh(dq, head_first_dim),
+                *rot_strides,
+                scale, k2_bias, v2_bias,
+                **kernel_kw
+            )
+
+        # dk / dv
+
+        kv_grid = (ceil_div(seq_len, block_kv), batch * kv_heads)
+
+        def run_dkv(k_own, k_oth, v_own, v_oth, ko_st, kt_st, vo_st, vt_st, win, is_kv2, need_k, need_v):
+            dk_buf = torch.empty_like(k_own)
+            dv_buf = torch.empty_like(v_own)
+
+            two_simplicial_attn_bwd_dkv_kernel[kv_grid](
+                q, k_own, k_oth, v_own, v_oth, dout, m, delta, dk_buf, dv_buf, rot_a, rot_b,
+                seq_len, heads, kv_heads, dim, p_chunks, d_rest,
+                *win,
+                *q_st, *ko_st, *kt_st, *vo_st, *vt_st, *do_st,
+                *strides_bsh(dk_buf, head_first_dim),
+                *strides_bsh(dv_buf, head_first_dim),
+                *rot_strides,
+                scale,
+                k2_bias if is_kv2 else 0.0,
+                0.0 if is_kv2 else k2_bias,
+                v2_bias if is_kv2 else 0.0,
+                0.0 if is_kv2 else v2_bias,
+                -1.0 if is_kv2 else 1.0,
+                **kernel_kw
+            )
+
+            return (dk_buf if need_k else None), (dv_buf if need_v else None)
+
+        if need_k1 or need_v1:
+            dk1, dv1 = run_dkv(k1, k2, v1, v2, k1_st, k2_st, v1_st, v2_st, (*w1_bounds, *w2_bounds), False, need_k1, need_v1)
+
+        if need_k2 or need_v2:
+            dk2, dv2 = run_dkv(k2, k1, v2, v1, k2_st, k1_st, v2_st, v1_st, (*w2_bounds, *w1_bounds), True, need_k2, need_v2)
+
+        return dq, dk1, dk2, dv1, dv2, *((None,) * 11)
+
+# public api
+
+def sliding_two_simplicial_attn(
+    q: Tensor,
+    keys: Tuple[Tensor, Tensor],
+    values: Tuple[Tensor, Tensor],
+    w1: Optional[Union[int, Tuple[int, int]]] = 512,
+    w2: Optional[Union[int, Tuple[int, int]]] = 32,
+    causal: bool = True,
+    use_signed_determinant: bool = False,
+    rotary_emb: Optional[Union[Tensor, Tuple[Tensor, Tensor]]] = None,
+    scale: Optional[float] = None,
+    k2_bias: float = 0.,
+    v2_bias: float = 0.,
+    head_first_dim: bool = False,
+    pad_to_multiple_of: Optional[int] = None
+) -> Tensor:
+    assert TRITON_AVAILABLE, 'triton is required for CUDA sliding_two_simplicial_attn'
+    assert all(t.is_cuda for t in (q, *keys, *values)), 'all inputs must be on CUDA device'
+    assert q.dtype in (torch.float16, torch.bfloat16, torch.float32), f'unsupported dtype {q.dtype}'
+
+    (
+        q, k1, k2, v1, v2,
+        rot_a, rot_b, rot_mode, rot_strides,
+        w1_bounds, w2_bounds,
+        scale, k2_bias, v2_bias
+    ) = prepare_simplicial_inputs(
+        q, keys, values,
+        w1 = w1,
+        w2 = w2,
+        causal = causal,
+        rotary_emb = rotary_emb,
+        scale = scale,
+        k2_bias = k2_bias,
+        v2_bias = v2_bias,
+        head_first_dim = head_first_dim
+    )
+
+    return SlidingTwoSimplicialAttention.apply(
+        q, k1, k2, v1, v2,
+        rot_a, rot_b, rot_mode, rot_strides,
+        w1_bounds, w2_bounds,
+        scale, bool(use_signed_determinant), k2_bias, v2_bias, bool(head_first_dim)
+    )
+
+class SlidingWindowTwoSimplicialMHA(_SlidingWindowTwoSimplicialMHA):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, attend_fn = sliding_two_simplicial_attn, **kwargs)

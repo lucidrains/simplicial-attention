@@ -1,6 +1,6 @@
 [project]
 name = "simplicial-attention"
-version = "0.1.6"
+version = "0.1.7"
 description = "(2) - Simplicial Attention"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -59,6 +59,14 @@ dev-dependencies = []
 
 [tool.hatch.metadata]
 allow-direct-references = true
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "simplicial_attention",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["simplicial_attention"]

@@ -20,13 +20,32 @@ $ pip install simplicial-attention
 
 ```python
 import torch
-from simplicial_attention.triton_two_simplicial_attention import SlidingWindowTwoSimplicialMHA
+from simplicial_attention import SlidingWindowTwoSimplicialMHA
 
 higher_order_attn = SlidingWindowTwoSimplicialMHA(
     dim = 512,
     dim_head = 64,
     heads = 8
-).cuda()
+).cuda() # or .to('mps')
+
+tokens = torch.randn(2, 1024, 512).cuda()
+
+assert higher_order_attn(tokens).shape == tokens.shape
+```
+
+With determinant-based SO(3) rotary embeddings:
+
+```python
+import torch
+from simplicial_attention import SlidingWindowTwoSimplicialMHA
+
+higher_order_attn = SlidingWindowTwoSimplicialMHA(
+    dim = 512,
+    dim_head = 64,
+    heads = 8,
+    use_determinant_rotary = True,
+    rotary_random_axes = True # optional, defaults to canonical z-axis
+).cuda() # or .to('mps')
 
 tokens = torch.randn(2, 1024, 512).cuda()
 

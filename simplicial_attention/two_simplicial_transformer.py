@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 from einops import rearrange, repeat
 
-from simplicial_attention.triton_two_simplicial_attention import SlidingWindowTwoSimplicialMHA
+from simplicial_attention.simplicial_mha import SlidingWindowTwoSimplicialMHA
 
 # helper functions
 
